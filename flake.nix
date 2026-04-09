@@ -63,41 +63,10 @@
             )
           '';
 
-          # preBuild = ''
-          #   makeFlagsArray+=(
-          #     "CXX=g++"
-          #     "CXXFLAGS=$(pkg-config --cflags gtkmm-3.0 sdl2 dbus-1)"
-          #   )
-          # '';
-
-          # postPatch = ''
-          #   echo "Patching Makefile for NixOS / pkg-config"
-
-          #   # remove entire broken CFLAGS/CXXFLAGS definitions
-          #   substituteInPlace Makefile \
-          #     --replace '^CFLAGS.*$$' 'CFLAGS := $(shell pkg-config --cflags gtk+-3.0 sdl2 wayland-client)' \
-          #     --replace '^CXXFLAGS.*$$' 'CXXFLAGS := $(shell pkg-config --cflags gtkmm-3.0 sdl2 wayland-client)'
-
-          #   # replace LIBS with pkg-config libs plus manual linking for things that lack .pc
-          #   substituteInPlace Makefile \
-          #     --replace '^LIBS.*$$' 'LIBS := $(shell pkg-config --libs gtkmm-3.0 sdl2 wayland-client) -lopenvr_api -lGL -ldl'
-
-          #   echo "Makefile patched."
-          # '';
-
           installPhase = ''
             runHook preInstall
 
             mkdir -p $out/bin
-
-            # Try standard install first
-            # if grep -q install Makefile; then
-            #   make install PREFIX=$out
-            # else
-              # fallback: copy binary manually
-            #   cp vr-desktop $out/bin/ || true
-            #   cp VRDesktop $out/bin/ || true
-            # fi
             cp vrdesktop $out/bin/
 
             runHook postInstall
