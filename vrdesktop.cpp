@@ -1,5 +1,5 @@
 // vrdesktop.cpp
-// Wayland wlr-screencopy + SDL2 + OpenGL + OpenVR.
+// Wayland wlr-screencopy + SDL2 + OpenGL + OpenXR.
 // - Default output: DP-3 (override: -o NAME)
 // - Continuous capture (~120 fps) with cursor
 // - Shows captured desktop on a quad in the SDL window (unless --no-window)
@@ -43,7 +43,13 @@
 #include <GL/gl.h>
 #include <GL/glext.h>
 
-#include <openvr.h>
+// OpenXR headers
+#include <X11/Xlib.h>
+#include <GL/glx.h>
+#define XR_USE_PLATFORM_XLIB
+#define XR_USE_GRAPHICS_API_OPENGL
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
 
 #include <thread>
 #include <mutex>
@@ -495,108 +501,227 @@ static void upload_frame_to_texture(screencopy_state *st,
 }
 
 // ---------------------------------------------------------------------------
-// OpenVR state (minimal, with per-eye textures)
+// OpenXR state
 // ---------------------------------------------------------------------------
 
 struct VRState {
-    vr::IVRSystem *system = nullptr;
+    XrInstance instance = XR_NULL_HANDLE;
+    XrSession session = XR_NULL_HANDLE;
+    XrSystemId systemId = XR_NULL_SYSTEM_ID;
+    XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+    XrSpace worldSpace = XR_NULL_HANDLE;
+    XrViewConfigurationType viewConfigType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+    
     uint32_t rtWidth = 0;
     uint32_t rtHeight = 0;
-    GLuint eyeFbo[2]{0, 0};
-    GLuint eyeTex[2]{0, 0};
+
+    struct EyeData {
+        XrSwapchain swapchain = XR_NULL_HANDLE;
+        std::vector<XrSwapchainImageOpenGLKHR> images;
+        std::vector<GLuint> fbos;
+    };
+    EyeData eyes[2];
+
+    bool sessionRunning = false;
 };
 
-static bool init_openvr(VRState &vrState)
+#include <GL/glx.h>
+
+static void logXrResult(XrInstance instance, XrResult res, const char* msg)
 {
-    vr::EVRInitError eError = vr::VRInitError_None;
-    vrState.system = vr::VR_Init(&eError, vr::VRApplication_Scene);
-    if (eError != vr::VRInitError_None) {
-        std::fprintf(stderr, "Unable to init OpenVR: %s\n",
-                     vr::VR_GetVRInitErrorAsEnglishDescription(eError));
-        vrState.system = nullptr;
+    char buf[XR_MAX_RESULT_STRING_SIZE];
+    if (instance != XR_NULL_HANDLE && xrResultToString(instance, res, buf) == XR_SUCCESS) {
+        std::fprintf(stderr, "OpenXR: %s: %s (%d)\n", msg, buf, (int)res);
+    } else {
+        std::fprintf(stderr, "OpenXR: %s: %d\n", msg, (int)res);
+    }
+}
+
+static bool init_openxr(VRState &vrState)
+{
+    // 1. Create Instance
+    const char* extensions[] = { XR_KHR_OPENGL_ENABLE_EXTENSION_NAME };
+    XrInstanceCreateInfo ici = {XR_TYPE_INSTANCE_CREATE_INFO};
+    ici.enabledExtensionCount = 1;
+    ici.enabledExtensionNames = extensions;
+    strncpy(ici.applicationInfo.applicationName, "VRDesktop", XR_MAX_APPLICATION_NAME_SIZE);
+    ici.applicationInfo.apiVersion = XR_CURRENT_API_VERSION;
+
+    XrResult res = xrCreateInstance(&ici, &vrState.instance);
+    if (res != XR_SUCCESS) {
+        logXrResult(XR_NULL_HANDLE, res, "Failed to create instance");
         return false;
     }
 
-    if (!vr::VRCompositor()) {
-        std::fprintf(stderr, "OpenVR Compositor initialization failed.\n");
-        vr::VR_Shutdown();
-        vrState.system = nullptr;
+    // 2. Get System
+    XrSystemGetInfo sgi = {XR_TYPE_SYSTEM_GET_INFO};
+    sgi.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+    res = xrGetSystem(vrState.instance, &sgi, &vrState.systemId);
+    if (res != XR_SUCCESS) {
+        logXrResult(vrState.instance, res, "Failed to get system (Is your headset connected?)");
         return false;
     }
 
-    vrState.system->GetRecommendedRenderTargetSize(&vrState.rtWidth, &vrState.rtHeight);
-    std::fprintf(stderr, "OpenVR recommended size: %ux%u\n",
-                 vrState.rtWidth, vrState.rtHeight);
-    // For PSVR2 you should see something like ~2000x2040 here.
+    // 3. Check Graphics Requirements
+    PFN_xrGetOpenGLGraphicsRequirementsKHR pfnGetOpenGLGraphicsRequirementsKHR = nullptr;
+    xrGetInstanceProcAddr(vrState.instance, "xrGetOpenGLGraphicsRequirementsKHR", (PFN_xrVoidFunction*)&pfnGetOpenGLGraphicsRequirementsKHR);
+    XrGraphicsRequirementsOpenGLKHR graphicsRequirements = {XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
+    if (pfnGetOpenGLGraphicsRequirementsKHR) {
+        pfnGetOpenGLGraphicsRequirementsKHR(vrState.instance, vrState.systemId, &graphicsRequirements);
+    }
 
-    glGenFramebuffers(2, vrState.eyeFbo);
-    glGenTextures(2, vrState.eyeTex);
+    // 4. Create Session with Graphics Binding
+    XrGraphicsBindingOpenGLXlibKHR graphicsBinding = {XR_TYPE_GRAPHICS_BINDING_OPENGL_XLIB_KHR};
+    graphicsBinding.xDisplay = glXGetCurrentDisplay();
+    graphicsBinding.glxContext = glXGetCurrentContext();
+    graphicsBinding.glxDrawable = glXGetCurrentDrawable();
 
-    for (int i = 0; i < 2; ++i) {
-        glBindTexture(GL_TEXTURE_2D, vrState.eyeTex[i]);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexImage2D(
-            GL_TEXTURE_2D,
-            0,
-            GL_RGBA8,
-            (GLsizei)vrState.rtWidth,
-            (GLsizei)vrState.rtHeight,
-            0,
-            GL_RGBA,
-            GL_UNSIGNED_BYTE,
-            nullptr
-        );
+    if (graphicsBinding.xDisplay) {
+        glXQueryContext(graphicsBinding.xDisplay, graphicsBinding.glxContext, GLX_VISUAL_ID, (int*)&graphicsBinding.visualid);
 
-        glBindFramebuffer(GL_FRAMEBUFFER, vrState.eyeFbo[i]);
-        glFramebufferTexture2D(
-            GL_FRAMEBUFFER,
-            GL_COLOR_ATTACHMENT0,
-            GL_TEXTURE_2D,
-            vrState.eyeTex[i],
-            0
-        );
-
-        GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
-        if (status != GL_FRAMEBUFFER_COMPLETE) {
-            std::fprintf(stderr, "FBO %d incomplete (status=0x%x)\n", i, status);
+        int fbConfigID = 0;
+        glXQueryContext(graphicsBinding.xDisplay, graphicsBinding.glxContext, GLX_FBCONFIG_ID, &fbConfigID);
+        if (fbConfigID != 0) {
+            int nConfigs = 0;
+            int attribs[] = {GLX_FBCONFIG_ID, fbConfigID, None};
+            GLXFBConfig* configs = glXChooseFBConfig(graphicsBinding.xDisplay, DefaultScreen(graphicsBinding.xDisplay), attribs, &nConfigs);
+            if (nConfigs > 0) {
+                graphicsBinding.glxFBConfig = configs[0];
+                XFree(configs);
+            }
         }
     }
 
+    if (!graphicsBinding.xDisplay || !graphicsBinding.glxContext || !graphicsBinding.glxDrawable || !graphicsBinding.glxFBConfig) {
+        std::fprintf(stderr, "OpenXR: Incomplete GLX binding (Display=%p, Context=%p, Drawable=%p, FBConfig=%p)\n",
+            graphicsBinding.xDisplay, graphicsBinding.glxContext, (void*)graphicsBinding.glxDrawable, graphicsBinding.glxFBConfig);
+    }
+
+    XrSessionCreateInfo sci = {XR_TYPE_SESSION_CREATE_INFO};
+    sci.next = &graphicsBinding;
+    sci.systemId = vrState.systemId;
+
+    res = xrCreateSession(vrState.instance, &sci, &vrState.session);
+    if (res != XR_SUCCESS) {
+        logXrResult(vrState.instance, res, "Failed to create session");
+        return false;
+    }
+
+    // 5. Create Reference Space
+    XrReferenceSpaceCreateInfo rsci = {XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+    rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_STAGE;
+    rsci.poseInReferenceSpace.orientation.w = 1.0f;
+    if (xrCreateReferenceSpace(vrState.session, &rsci, &vrState.worldSpace) != XR_SUCCESS) {
+        // Fallback to LOCAL
+        rsci.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+        xrCreateReferenceSpace(vrState.session, &rsci, &vrState.worldSpace);
+    }
+
+    // 6. Query View Configuration and Create Swapchains
+    uint32_t viewCount = 0;
+    xrEnumerateViewConfigurationViews(vrState.instance, vrState.systemId, vrState.viewConfigType, 0, &viewCount, nullptr);
+    std::vector<XrViewConfigurationView> configViews(viewCount, {XR_TYPE_VIEW_CONFIGURATION_VIEW});
+    xrEnumerateViewConfigurationViews(vrState.instance, vrState.systemId, vrState.viewConfigType, viewCount, &viewCount, configViews.data());
+
+    vrState.rtWidth = configViews[0].recommendedImageRectWidth;
+    vrState.rtHeight = configViews[0].recommendedImageRectHeight;
+
+    for (uint32_t i = 0; i < 2; ++i) {
+        XrSwapchainCreateInfo swci = {XR_TYPE_SWAPCHAIN_CREATE_INFO};
+        swci.arraySize = 1;
+        swci.format = GL_SRGB8_ALPHA8;
+        swci.width = vrState.rtWidth;
+        swci.height = vrState.rtHeight;
+        swci.mipCount = 1;
+        swci.faceCount = 1;
+        swci.sampleCount = 1;
+        swci.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+
+        xrCreateSwapchain(vrState.session, &swci, &vrState.eyes[i].swapchain);
+
+        uint32_t imageCount = 0;
+        xrEnumerateSwapchainImages(vrState.eyes[i].swapchain, 0, &imageCount, nullptr);
+        vrState.eyes[i].images.resize(imageCount, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR});
+        xrEnumerateSwapchainImages(vrState.eyes[i].swapchain, imageCount, &imageCount, (XrSwapchainImageBaseHeader*)vrState.eyes[i].images.data());
+
+        vrState.eyes[i].fbos.resize(imageCount);
+        glGenFramebuffers(imageCount, vrState.eyes[i].fbos.data());
+        for (uint32_t j = 0; j < imageCount; ++j) {
+            glBindFramebuffer(GL_FRAMEBUFFER, vrState.eyes[i].fbos[j]);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, vrState.eyes[i].images[j].image, 0);
+        }
+    }
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
-    glBindTexture(GL_TEXTURE_2D, 0);
 
     return true;
 }
 
-static void shutdown_openvr(VRState &vrState)
+static void shutdown_openxr(VRState &vrState)
 {
-    if (vrState.eyeTex[0] || vrState.eyeTex[1]) {
-        glDeleteTextures(2, vrState.eyeTex);
-        vrState.eyeTex[0] = vrState.eyeTex[1] = 0;
+    if (vrState.session != XR_NULL_HANDLE) {
+        for (int i = 0; i < 2; ++i) {
+            if (vrState.eyes[i].swapchain != XR_NULL_HANDLE) {
+                glDeleteFramebuffers(vrState.eyes[i].fbos.size(), vrState.eyes[i].fbos.data());
+                xrDestroySwapchain(vrState.eyes[i].swapchain);
+            }
+        }
+        xrDestroySpace(vrState.worldSpace);
+        xrDestroySession(vrState.session);
     }
-    if (vrState.eyeFbo[0] || vrState.eyeFbo[1]) {
-        glDeleteFramebuffers(2, vrState.eyeFbo);
-        vrState.eyeFbo[0] = vrState.eyeFbo[1] = 0;
-    }
-    if (vrState.system) {
-        vr::VR_Shutdown();
-        vrState.system = nullptr;
+    if (vrState.instance != XR_NULL_HANDLE) {
+        xrDestroyInstance(vrState.instance);
     }
 }
 
 // ---------------------------------------------------------------------------
-// Helpers: convert OpenVR matrix to OpenGL column-major
+// Helpers: convert OpenXR to OpenGL column-major
 // ---------------------------------------------------------------------------
 
-// --------- Simple 4x4 matrix helpers (row-major) ---------
-
-static void mat4_identity(float m[16])
-{
-    std::memset(m, 0, 16 * sizeof(float));
+static void mat4_identity(float m[16]) {
+    std::fill(m, m + 16, 0.0f);
     m[0] = m[5] = m[10] = m[15] = 1.0f;
 }
 
+// Convert OpenXR pose to column-major 4x4 matrix
+static void xrPoseToMatrix(const XrPosef& pose, float* m) {
+    float x = pose.orientation.x, y = pose.orientation.y, z = pose.orientation.z, w = pose.orientation.w;
+    float x2 = x + x, y2 = y + y, z2 = z + z;
+    float xx = x * x2, xy = x * y2, xz = x * z2;
+    float yy = y * y2, yz = y * z2, zz = z * z2;
+    float wx = w * x2, wy = w * y2, wz = w * z2;
+
+    m[0] = 1.0f - (yy + zz); m[4] = xy - wz;         m[8] = xz + wy;          m[12] = pose.position.x;
+    m[1] = xy + wz;          m[5] = 1.0f - (xx + zz); m[9] = yz - wx;          m[13] = pose.position.y;
+    m[2] = xz - wy;          m[6] = yz + wx;         m[10] = 1.0f - (xx + yy); m[14] = pose.position.z;
+    m[3] = 0.0f;             m[7] = 0.0f;            m[11] = 0.0f;             m[15] = 1.0f;
+}
+
+static void xrProjMatrix(const XrFovf& fov, float nearZ, float farZ, float* m) {
+    float tanLeft = tanf(fov.angleLeft);
+    float tanRight = tanf(fov.angleRight);
+    float tanDown = tanf(fov.angleDown);
+    float tanUp = tanf(fov.angleUp);
+    float tanWidth = tanRight - tanLeft;
+    float tanHeight = tanUp - tanDown;
+
+    std::fill(m, m + 16, 0.0f);
+    m[0] = 2.0f / tanWidth;
+    m[5] = 2.0f / tanHeight;
+    m[8] = (tanRight + tanLeft) / tanWidth;
+    m[9] = (tanUp + tanDown) / tanHeight;
+    m[10] = -(farZ + nearZ) / (farZ - nearZ);
+    m[11] = -1.0f;
+    m[14] = -(2.0f * farZ * nearZ) / (farZ - nearZ);
+}
+
+static void mat4_row_to_col(const float inRow[16], float outCol[16])
+{
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c)
+            outCol[c * 4 + r] = inRow[r * 4 + c];
+}
+
+// Multiply matrices (row-major)
 static void mat4_mul_row(const float a[16], const float b[16], float out[16])
 {
     for (int r = 0; r < 4; ++r) {
@@ -610,30 +735,10 @@ static void mat4_mul_row(const float a[16], const float b[16], float out[16])
     }
 }
 
-static void mat4_row_to_col(const float inRow[16], float outCol[16])
-{
-    for (int r = 0; r < 4; ++r)
-        for (int c = 0; c < 4; ++c)
-            outCol[c*4 + r] = inRow[r*4 + c];
-}
-
-// Convert OpenVR HmdMatrix34_t to 4x4 row-major
-static void mat4_from_HmdMatrix34_row(const vr::HmdMatrix34_t &m34, float m44[16])
-{
-    mat4_identity(m44);
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            m44[r*4 + c] = m34.m[r][c];
-        }
-    }
-}
-
-// Invert a rigid-body 4x4 (R|t; 0|1) into row-major
+// Invert rigid 4x4 matrix
 static void mat4_invert_rigid_row(const float in[16], float out[16])
 {
-    // Extract rotation (upper 3x3) and translation (last column)
-    float R[3][3];
-    float t[3];
+    float R[3][3], t[3];
     for (int r = 0; r < 3; ++r) {
         for (int c = 0; c < 3; ++c) {
             R[r][c] = in[r*4 + c];
@@ -641,13 +746,11 @@ static void mat4_invert_rigid_row(const float in[16], float out[16])
         t[r] = in[r*4 + 3];
     }
 
-    // R^T
     float Rt[3][3];
     for (int r = 0; r < 3; ++r)
         for (int c = 0; c < 3; ++c)
             Rt[r][c] = R[c][r];
 
-    // t' = -R^T * t
     float tInv[3];
     for (int r = 0; r < 3; ++r) {
         tInv[r] = -(Rt[r][0] * t[0] +
@@ -664,7 +767,7 @@ static void mat4_invert_rigid_row(const float in[16], float out[16])
     }
 }
 
-// --------- Global state for plane and head pose ---------
+// Global state for plane and head pose
 static bool running = true;
 static bool g_useCurvedSurface = false;
 static bool hideWindow = true;               // --no-window
@@ -672,22 +775,19 @@ static float g_planePoseRow[16];            // absoluteFromPlane (row-major)
 static bool  g_planePoseInitialized = false;
 static bool  g_curvePoseInitialized = false;
 
-
 static float g_lastAbsoluteFromHeadRow[16]; // absoluteFromHead
 static bool  g_haveHeadPose = false;
 
-// recenter: place plane planeDistance meters in front of current head
+// Recenter plane at distance
 static void recenter_plane(float planeDistance)
 {
     if (!g_haveHeadPose)
         return;
 
-    // headToPlane: translate along -Z in head space
     float headToPlane[16];
     mat4_identity(headToPlane);
-    headToPlane[2*4 + 3] = -planeDistance;  // row 2, col 3 (z translation)
+    headToPlane[2*4 + 3] = -planeDistance;
 
-    // absoluteFromPlane = absoluteFromHead * headToPlane
     mat4_mul_row(g_lastAbsoluteFromHeadRow, headToPlane, g_planePoseRow);
     g_planePoseInitialized = true;
     g_curvePoseInitialized = true;
@@ -695,35 +795,37 @@ static void recenter_plane(float planeDistance)
     std::fprintf(stderr, "Recenter plane at distance %.2f m\n", planeDistance);
 }
 
-// recenter: place plane planeDistance meters in front of current head
+// Recenter curve at distance
 static void recenter_curve(float curveDistance)
 {
     if (!g_haveHeadPose)
         return;
 
-    // headTocurve: translate along -Z in head space
     float headToCurve[16];
     mat4_identity(headToCurve);
-    headToCurve[2*4 + 3] = -curveDistance;  // row 2, col 3 (z translation)
+    headToCurve[2*4 + 3] = -curveDistance;
 
-    // absoluteFromCurve = absoluteFromHead * headToCurve
     mat4_mul_row(g_lastAbsoluteFromHeadRow, headToCurve, g_planePoseRow);
     g_curvePoseInitialized = true;
 
     std::fprintf(stderr, "Recenter curve at distance %.2f m\n", curveDistance);
 }
 
-static void load_gl_projection_from_vr(const vr::HmdMatrix44_t &m)
+// Setup OpenGL projection (legacy fixed-pipeline, might not be used anymore)
+static void load_gl_projection(const float fovRadians)
 {
-    float mat[16];
-    // OpenVR is row-major; OpenGL wants column-major
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            mat[c * 4 + r] = m.m[r][c];
-        }
-    }
+    float nearZ = 0.01f;
+    float farZ = 100.0f;
+    float f = 1.0f / tanf(fovRadians * 0.5f);
+    float proj[16] = {
+        f, 0.0f, 0.0f, 0.0f,
+        0.0f, f, 0.0f, 0.0f,
+        0.0f, 0.0f, -(farZ + nearZ) / (farZ - nearZ), -1.0f,
+        0.0f, 0.0f, -(2.0f * farZ * nearZ) / (farZ - nearZ), 0.0f
+    };
+
     glMatrixMode(GL_PROJECTION);
-    glLoadMatrixf(mat);
+    glLoadMatrixf(proj);
 }
 
 // Render plane in 3D (XY plane at z=0; caller sets camera/modelview)
@@ -976,6 +1078,31 @@ static void capture_thread_func(screencopy_state *st)
     }
 }
 
+static void poll_openxr_events(VRState &vrState)
+{
+    XrEventDataBuffer event = {XR_TYPE_EVENT_DATA_BUFFER};
+    while (xrPollEvent(vrState.instance, &event) == XR_SUCCESS) {
+        switch (event.type) {
+            case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+                XrEventDataSessionStateChanged* changed = (XrEventDataSessionStateChanged*)&event;
+                vrState.state = changed->state;
+                if (vrState.state == XR_SESSION_STATE_READY) {
+                    XrSessionBeginInfo sbi = {XR_TYPE_SESSION_BEGIN_INFO};
+                    sbi.primaryViewConfigurationType = vrState.viewConfigType;
+                    xrBeginSession(vrState.session, &sbi);
+                    vrState.sessionRunning = true;
+                } else if (vrState.state == XR_SESSION_STATE_STOPPING) {
+                    xrEndSession(vrState.session);
+                    vrState.sessionRunning = false;
+                }
+                break;
+            }
+            default: break;
+        }
+        event = {XR_TYPE_EVENT_DATA_BUFFER};
+    }
+}
+
 // ----------------------------------------------------------------------
 // documentation
 // ----------------------------------------------------------------------
@@ -984,7 +1111,7 @@ static void print_usage(const char *prog)
 {
     fprintf(stderr,
         "------------------------------------------------------------\n"
-        " VR Desktop Viewer (Wayland + OpenGL + OpenVR)\n"
+        "  VR Desktop Viewer (Wayland + OpenGL + OpenXR)\n"
         "------------------------------------------------------------\n"
         "Usage:\n"
         "  %s [OPTIONS]\n"
@@ -1019,7 +1146,7 @@ static void print_usage(const char *prog)
         "  - Captures a Wayland desktop at full resolution (wlr-screencopy)\n"
         "  - Uploads it as a GL texture (1:1 pixels)\n"
         "  - Renders the desktop as a floating surface in VR\n"
-        "  - Uses OpenVR for full head-tracked viewing\n"
+        "    - Uses OpenXR for full head-tracked viewing\n"
         "  - Supports flat or curved viewing surfaces\n"
         "  - Allows zooming and recentring in real time\n"
         "\n"
@@ -1245,12 +1372,12 @@ int main(int argc, char **argv)
     // Window size is irrelevant for VR resolution
     int winW = 1280, winH = 720;
 
-    // ---------------- OpenVR init ----------------
+    // ---------------- OpenXR init ----------------
     VRState vrState{};
-    bool vr_ok = init_openvr(vrState);
+    bool vr_ok = init_openxr(vrState);
 
     if (!vr_ok)
-        fprintf(stderr, "OpenVR unavailable — VR disabled.\n");
+        fprintf(stderr, "OpenXR unavailable — VR disabled.\n");
 
     // ---------------- Capture first frame ----------------
     GLuint desktopTex = 0;
@@ -1483,114 +1610,102 @@ int main(int argc, char **argv)
     }
 
 
-        // ------------ VR rendering ------------
-    if (vr_ok && desktopTexInitialized) {
-        vr::TrackedDevicePose_t poses[vr::k_unMaxTrackedDeviceCount];
-        vr::VRCompositor()->WaitGetPoses(
-        poses, vr::k_unMaxTrackedDeviceCount, nullptr, 0);
+        // ------------ OpenXR events and rendering ------------
+        if (vr_ok) {
+            poll_openxr_events(vrState);
+            
+            if (vrState.sessionRunning) {
+                XrFrameWaitInfo fwi = {XR_TYPE_FRAME_WAIT_INFO};
+                XrFrameState fs = {XR_TYPE_FRAME_STATE};
+                xrWaitFrame(vrState.session, &fwi, &fs);
 
-        // ---- Get latest HMD pose once per frame ----
-        const vr::TrackedDevicePose_t &hmdPose =
-        poses[vr::k_unTrackedDeviceIndex_Hmd];
+                XrFrameBeginInfo fbi = {XR_TYPE_FRAME_BEGIN_INFO};
+                xrBeginFrame(vrState.session, &fbi);
 
-        if (hmdPose.bPoseIsValid) {
-            mat4_from_HmdMatrix34_row(
-            hmdPose.mDeviceToAbsoluteTracking,
-            g_lastAbsoluteFromHeadRow
-            );
-            g_haveHeadPose = true;
+                std::vector<XrCompositionLayerBaseHeader*> layers;
+                XrCompositionLayerProjection layer = {XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+                std::vector<XrCompositionLayerProjectionView> projectionViews(2, {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW});
 
-            // First-time setup of plane/curve pose
-            if (!g_planePoseInitialized) {
-                recenter_plane(planeDistance);
-            }
-            if (!g_curvePoseInitialized) {
-                recenter_curve(curveDistance);
-            }
-        }
-        // Safety: if we *still* don't have a pose, skip VR for this frame
-        if (!g_haveHeadPose) {
-            // Optionally clear the eye FBOs to black so they don't contain garbage
-            for (int eye = 0; eye < 2; ++eye) {
-                glBindFramebuffer(GL_FRAMEBUFFER, vrState.eyeFbo[eye]);
-                glViewport(0, 0, vrState.rtWidth, vrState.rtHeight);
-                glClearColor(0.f, 0.f, 0.f, 1.f);
-                glClear(GL_COLOR_BUFFER_BIT);
-            }
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        } else {
-            // ---- Render each eye using the same HMD pose ----
-            for (int eye = 0; eye < 2; ++eye) {
-                vr::Hmd_Eye vrEye = (eye == 0) ? vr::Eye_Left : vr::Eye_Right;
+                if (fs.shouldRender) {
+                    XrViewState vs = {XR_TYPE_VIEW_STATE};
+                    XrViewLocateInfo vli = {XR_TYPE_VIEW_LOCATE_INFO};
+                    vli.viewConfigurationType = vrState.viewConfigType;
+                    vli.displayTime = fs.predictedDisplayTime;
+                    vli.space = vrState.worldSpace;
 
-                // Get eye->head transform from OpenVR
-                vr::HmdMatrix34_t eyeToHead =
-                    vrState.system->GetEyeToHeadTransform(vrEye);
+                    uint32_t viewCount = 0;
+                    std::vector<XrView> views(2, {XR_TYPE_VIEW});
+                    xrLocateViews(vrState.session, &vli, &vs, 2, &viewCount, views.data());
 
-                float headFromEye[16];
-                mat4_from_HmdMatrix34_row(eyeToHead, headFromEye);
+                    // Use the head pose from the first view to update the plane recentering
+                    if (viewCount > 0) {
+                        float headMatrix[16];
+                        xrPoseToMatrix(views[0].pose, headMatrix);
+                        mat4_row_to_col(headMatrix, g_lastAbsoluteFromHeadRow);
+                        g_haveHeadPose = true;
 
-                // absolute<-eye = absolute<-head * head<-eye
-                float absoluteFromEye[16];
-                mat4_mul_row(g_lastAbsoluteFromHeadRow, headFromEye, absoluteFromEye);
+                        if (!g_planePoseInitialized) recenter_plane(planeDistance);
+                        if (!g_curvePoseInitialized) recenter_curve(curveDistance);
+                    }
 
-                // eye<-absolute = inverse(absolute<-eye)
-                float eyeFromAbsoluteRow[16];
-                mat4_invert_rigid_row(absoluteFromEye, eyeFromAbsoluteRow);
+                    for (int eye = 0; eye < 2; ++eye) {
+                        uint32_t imageIndex = 0;
+                        XrSwapchainImageAcquireInfo ai = {XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+                        xrAcquireSwapchainImage(vrState.eyes[eye].swapchain, &ai, &imageIndex);
 
-                // eye<-plane = eye<-absolute * absolute<-plane
-                float eyeFromPlaneRow[16];
-                mat4_mul_row(eyeFromAbsoluteRow, g_planePoseRow, eyeFromPlaneRow);
+                        XrSwapchainImageWaitInfo wi = {XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+                        wi.timeout = XR_INFINITE_DURATION;
+                        xrWaitSwapchainImage(vrState.eyes[eye].swapchain, &wi);
 
-                // Convert to column-major for OpenGL
-                float mvCol[16];
-                mat4_row_to_col(eyeFromPlaneRow, mvCol);
+                        glBindFramebuffer(GL_FRAMEBUFFER, vrState.eyes[eye].fbos[imageIndex]);
+                        glViewport(0, 0, vrState.rtWidth, vrState.rtHeight);
+                        glClearColor(0, 0, 0, 1);
+                        glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
 
-                // Projection from OpenVR
-                vr::HmdMatrix44_t proj =
-                    vrState.system->GetProjectionMatrix(vrEye, 0.1f, 100.0f);
+                        float proj[16], view[16], viewInv[16];
+                        xrProjMatrix(views[eye].fov, 0.05f, 100.0f, proj);
+                        xrPoseToMatrix(views[eye].pose, view);
+                        mat4_invert_rigid_row(view, viewInv);
+                        float viewInvCol[16];
+                        mat4_row_to_col(viewInv, viewInvCol);
 
-                float projCol[16];
-                for (int r = 0; r < 4; ++r)
-                    for (int c = 0; c < 4; ++c)
-                        projCol[c*4 + r] = proj.m[r][c];
+                        glMatrixMode(GL_PROJECTION);
+                        glLoadMatrixf(proj);
+                        glMatrixMode(GL_MODELVIEW);
+                        glLoadMatrixf(viewInvCol);
 
-                // --- Draw into this eye's FBO ---
-                glBindFramebuffer(GL_FRAMEBUFFER, vrState.eyeFbo[eye]);
-                glViewport(0, 0, vrState.rtWidth, vrState.rtHeight);
+                        if (desktopTexInitialized) {
+                            if (g_useCurvedSurface) {
+                                render_desktop_curved_3d(desktopTex, planeWidth, planeHeight);
+                            } else {
+                                render_desktop_plane_3d(desktopTex, planeWidth, planeHeight);
+                            }
+                        }
 
-                glMatrixMode(GL_PROJECTION);
-                glLoadMatrixf(projCol);
+                        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+                        XrSwapchainImageReleaseInfo ri = {XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+                        xrReleaseSwapchainImage(vrState.eyes[eye].swapchain, &ri);
 
-                glMatrixMode(GL_MODELVIEW);
-                glLoadMatrixf(mvCol);
+                        projectionViews[eye].pose = views[eye].pose;
+                        projectionViews[eye].fov = views[eye].fov;
+                        projectionViews[eye].subImage.swapchain = vrState.eyes[eye].swapchain;
+                        projectionViews[eye].subImage.imageRect = {{0, 0}, {(int)vrState.rtWidth, (int)vrState.rtHeight}};
+                    }
 
-                glClearColor(0.f, 0.f, 0.f, 1.f);
-                glClear(GL_COLOR_BUFFER_BIT);
-
-                if (g_useCurvedSurface) {
-                    render_desktop_curved_3d(desktopTex, planeWidth, planeHeight);
-                } else {
-                    render_desktop_plane_3d(desktopTex, planeWidth, planeHeight);
+                    layer.space = vrState.worldSpace;
+                    layer.viewCount = 2;
+                    layer.views = projectionViews.data();
+                    layers.push_back((XrCompositionLayerBaseHeader*)&layer);
                 }
-            }
-            glBindFramebuffer(GL_FRAMEBUFFER, 0);
-        }
 
-        // ---- Submit both eyes to the compositor ----
-        vr::Texture_t leftEyeTex  = {
-            (void*)(uintptr_t)vrState.eyeTex[0],
-            vr::TextureType_OpenGL,
-            vr::ColorSpace_Auto
-        };
-        vr::Texture_t rightEyeTex = {
-            (void*)(uintptr_t)vrState.eyeTex[1],
-            vr::TextureType_OpenGL,
-            vr::ColorSpace_Auto
-        };
-        vr::VRCompositor()->Submit(vr::Eye_Left,  &leftEyeTex);
-        vr::VRCompositor()->Submit(vr::Eye_Right, &rightEyeTex);
-    }
+                XrFrameEndInfo fei = {XR_TYPE_FRAME_END_INFO};
+                fei.displayTime = fs.predictedDisplayTime;
+                fei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+                fei.layerCount = layers.size();
+                fei.layers = layers.data();
+                xrEndFrame(vrState.session, &fei);
+            }
+        }
         // ------------ Optional SDL window preview ------------
         if (!hideWindow && desktopTexInitialized) {
             SDL_GetWindowSize(window, &winW, &winH);
@@ -1614,7 +1729,7 @@ int main(int argc, char **argv)
     }
     if (desktopTex)
         glDeleteTextures(1, &desktopTex);
-        shutdown_openvr(vrState);
+        shutdown_openxr(vrState);
 
     if (st.buffer) wl_buffer_destroy(st.buffer);
     if (st.pool) wl_shm_pool_destroy(st.pool);

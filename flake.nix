@@ -22,12 +22,7 @@
           pname = "vrdesktop";
           version = "git";
 
-          src = pkgs.fetchFromGitHub {
-            owner = "DMJC";
-            repo = "VRDesktop";
-            rev = "master"; # ideally pin this
-            sha256 = "sha256-Gb1G3Qsq42hJbq2eAtHXtg8Ibhf1Zexh+fv/JInUhOI=";
-          };
+          src = ./.;
 
           nativeBuildInputs = with pkgs; [
             pkg-config
@@ -42,9 +37,9 @@
             glibmm
             SDL2
             wayland
-            openvr
+            openxr-loader
             libGL
-            libayatana-appindicator
+            libX11
             libayatana-appindicator
             libdbusmenu
             cairo
@@ -58,8 +53,8 @@
               "CC=gcc"
               "CXX=g++"
               "CFLAGS=$(pkg-config --cflags wayland-client)"
-              "CXXFLAGS=$(pkg-config --cflags gtkmm-3.0 sdl2 wayland-client ayatana-appindicator3-0.1 dbusmenu-glib-0.4 dbusmenu-gtk3-0.4) -I${pkgs.openvr}/include/openvr -pthread"
-              "LIBS=$(pkg-config --libs gtkmm-3.0 sdl2 wayland-client ayatana-appindicator3-0.1 dbusmenu-glib-0.4 dbusmenu-gtk3-0.4) -lopenvr_api -lGL -ldl"
+              "CXXFLAGS=$(pkg-config --cflags gtkmm-3.0 sdl2 wayland-client ayatana-appindicator3-0.1 dbusmenu-glib-0.4 dbusmenu-gtk3-0.4) -pthread"
+              "LIBS=$(pkg-config --libs gtkmm-3.0 sdl2 wayland-client ayatana-appindicator3-0.1 dbusmenu-glib-0.4 dbusmenu-gtk3-0.4) -lopenxr_loader -lGL -lX11 -ldl"
             )
           '';
 
