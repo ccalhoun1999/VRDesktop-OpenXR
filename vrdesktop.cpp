@@ -721,29 +721,29 @@ static void mat4_row_to_col(const float inRow[16], float outCol[16])
             outCol[c * 4 + r] = inRow[r * 4 + c];
 }
 
-// Multiply matrices (row-major)
-static void mat4_mul_row(const float a[16], const float b[16], float out[16])
+// Multiply matrices (column-major)
+static void mat4_mul_col(const float a[16], const float b[16], float out[16])
 {
-    for (int r = 0; r < 4; ++r) {
-        for (int c = 0; c < 4; ++c) {
-            out[r*4 + c] =
-                a[r*4 + 0] * b[0*4 + c] +
-                a[r*4 + 1] * b[1*4 + c] +
-                a[r*4 + 2] * b[2*4 + c] +
-                a[r*4 + 3] * b[3*4 + c];
+    for (int c = 0; c < 4; ++c) {
+        for (int r = 0; r < 4; ++r) {
+            out[c*4 + r] =
+                a[0*4 + r] * b[c*4 + 0] +
+                a[1*4 + r] * b[c*4 + 1] +
+                a[2*4 + r] * b[c*4 + 2] +
+                a[3*4 + r] * b[c*4 + 3];
         }
     }
 }
 
-// Invert rigid 4x4 matrix
-static void mat4_invert_rigid_row(const float in[16], float out[16])
+// Invert rigid 4x4 matrix (column-major)
+static void mat4_invert_rigid_col(const float in[16], float out[16])
 {
     float R[3][3], t[3];
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            R[r][c] = in[r*4 + c];
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            R[r][c] = in[c*4 + r];
         }
-        t[r] = in[r*4 + 3];
+        t[c] = in[12 + c];
     }
 
     float Rt[3][3];
@@ -759,23 +759,25 @@ static void mat4_invert_rigid_row(const float in[16], float out[16])
     }
 
     mat4_identity(out);
-    for (int r = 0; r < 3; ++r) {
-        for (int c = 0; c < 3; ++c) {
-            out[r*4 + c] = Rt[r][c];
+    for (int c = 0; c < 3; ++c) {
+        for (int r = 0; r < 3; ++r) {
+            out[c*4 + r] = Rt[r][c];
         }
-        out[r*4 + 3] = tInv[r];
     }
+    out[12] = tInv[0];
+    out[13] = tInv[1];
+    out[14] = tInv[2];
 }
 
 // Global state for plane and head pose
 static bool running = true;
 static bool g_useCurvedSurface = false;
 static bool hideWindow = true;               // --no-window
-static float g_planePoseRow[16];            // absoluteFromPlane (row-major)
+static float g_planePoseRow[16];            // absoluteFromPlane (column-major now)
 static bool  g_planePoseInitialized = false;
 static bool  g_curvePoseInitialized = false;
 
-static float g_lastAbsoluteFromHeadRow[16]; // absoluteFromHead
+static float g_lastAbsoluteFromHeadRow[16]; // absoluteFromHead (column-major)
 static bool  g_haveHeadPose = false;
 
 // Recenter plane at distance
@@ -786,9 +788,9 @@ static void recenter_plane(float planeDistance)
 
     float headToPlane[16];
     mat4_identity(headToPlane);
-    headToPlane[2*4 + 3] = -planeDistance;
+    headToPlane[14] = -planeDistance; // Translation is at index 12,13,14 in col-major
 
-    mat4_mul_row(g_lastAbsoluteFromHeadRow, headToPlane, g_planePoseRow);
+    mat4_mul_col(g_lastAbsoluteFromHeadRow, headToPlane, g_planePoseRow);
     g_planePoseInitialized = true;
     g_curvePoseInitialized = true;
 
@@ -803,9 +805,9 @@ static void recenter_curve(float curveDistance)
 
     float headToCurve[16];
     mat4_identity(headToCurve);
-    headToCurve[2*4 + 3] = -curveDistance;
+    headToCurve[14] = -curveDistance;
 
-    mat4_mul_row(g_lastAbsoluteFromHeadRow, headToCurve, g_planePoseRow);
+    mat4_mul_col(g_lastAbsoluteFromHeadRow, headToCurve, g_planePoseRow);
     g_curvePoseInitialized = true;
 
     std::fprintf(stderr, "Recenter curve at distance %.2f m\n", curveDistance);
@@ -1415,49 +1417,41 @@ int main(int argc, char **argv)
                 if (e.type == SDL_QUIT) running = false;
                if (e.type == SDL_KEYDOWN) {
                     SDL_Keycode key = e.key.keysym.sym;
-                    if (key == SDLK_ESCAPE || SDLK_q)
+                    if (key == SDLK_ESCAPE || key == SDLK_q)
                         running = false;
-                    else if (key == SDLK_KP_PLUS) {
+                    else if (key == SDLK_KP_PLUS || key == SDLK_PLUS || key == SDLK_EQUALS) {
                         // Zoom in
-                   if (!g_useCurvedSurface){
-                        planeDistance -= 0.1f;
-                        if (planeDistance < planeDistanceMin){
-                            planeDistance = planeDistanceMin;
-                                recenter_plane(planeDistance);
-                    }
-                }else{
-                        curveDistance -= 0.1f;
-                        if (curveDistance < curveDistanceMin){
-                            curveDistance = curveDistanceMin;
-                        recenter_curve(curveDistance);
-                }
-                }
-                    }
-                    else if (key == SDLK_KP_MINUS) {
-                        // Zoom out
-                if (!g_useCurvedSurface){
-                        planeDistance += 0.1f;
-                        if (planeDistance > planeDistanceMax){
-                            planeDistance = planeDistanceMax;
+                        if (!g_useCurvedSurface) {
+                            planeDistance -= 0.1f;
+                            if (planeDistance < planeDistanceMin) planeDistance = planeDistanceMin;
                             recenter_plane(planeDistance);
-                    }
-                }else{
-                        curveDistance += 0.1f;
-                        if (curveDistance > curveDistanceMax){
-                            curveDistance = curveDistanceMax;
-                        recenter_curve(curveDistance);
-                }
-                }
-                    }
-
-                    else if (key == SDLK_KP_5) {
-                        // Recenter plane at current distance
-                if (!g_useCurvedSurface){
-                            recenter_plane(planeDistance);
-                }else{
+                        } else {
+                            curveDistance -= 0.1f;
+                            if (curveDistance < curveDistanceMin) curveDistance = curveDistanceMin;
                             recenter_curve(curveDistance);
-                }
-            } else if (key == SDLK_c) {
+                        }
+                    }
+                    else if (key == SDLK_KP_MINUS || key == SDLK_MINUS) {
+                        // Zoom out
+                        if (!g_useCurvedSurface) {
+                            planeDistance += 0.1f;
+                            if (planeDistance > planeDistanceMax) planeDistance = planeDistanceMax;
+                            recenter_plane(planeDistance);
+                        } else {
+                            curveDistance += 0.1f;
+                            if (curveDistance > curveDistanceMax) curveDistance = curveDistanceMax;
+                            recenter_curve(curveDistance);
+                        }
+                    }
+                    else if (key == SDLK_KP_5 || key == SDLK_PAGEUP) {
+                        // Recenter plane at current distance
+                        if (!g_useCurvedSurface) {
+                            recenter_plane(planeDistance);
+                        } else {
+                            recenter_curve(curveDistance);
+                        }
+                    }
+ else if (key == SDLK_c) {
                     g_useCurvedSurface = !g_useCurvedSurface;
                     fprintf(stderr, "Surface mode: %s\n",
                         g_useCurvedSurface ? "curved" : "flat");
@@ -1593,7 +1587,7 @@ int main(int argc, char **argv)
             glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA,
                          g_sharedFrame.width,
                          g_sharedFrame.height,
-                         0, GL_RGBA, GL_UNSIGNED_BYTE,
+                         0, GL_BGRA, GL_UNSIGNED_BYTE,
                          g_sharedFrame.pixels.data());
             desktopTexInitialized = true;
         } else {
@@ -1602,7 +1596,7 @@ int main(int argc, char **argv)
                             0, 0,
                             g_sharedFrame.width,
                             g_sharedFrame.height,
-                            GL_RGBA, GL_UNSIGNED_BYTE,
+                            GL_BGRA, GL_UNSIGNED_BYTE,
                             g_sharedFrame.pixels.data());
         }
 
@@ -1639,9 +1633,7 @@ int main(int argc, char **argv)
 
                     // Use the head pose from the first view to update the plane recentering
                     if (viewCount > 0) {
-                        float headMatrix[16];
-                        xrPoseToMatrix(views[0].pose, headMatrix);
-                        mat4_row_to_col(headMatrix, g_lastAbsoluteFromHeadRow);
+                        xrPoseToMatrix(views[0].pose, g_lastAbsoluteFromHeadRow);
                         g_haveHeadPose = true;
 
                         if (!g_planePoseInitialized) recenter_plane(planeDistance);
@@ -1665,14 +1657,15 @@ int main(int argc, char **argv)
                         float proj[16], view[16], viewInv[16];
                         xrProjMatrix(views[eye].fov, 0.05f, 100.0f, proj);
                         xrPoseToMatrix(views[eye].pose, view);
-                        mat4_invert_rigid_row(view, viewInv);
-                        float viewInvCol[16];
-                        mat4_row_to_col(viewInv, viewInvCol);
+                        mat4_invert_rigid_col(view, viewInv);
 
                         glMatrixMode(GL_PROJECTION);
                         glLoadMatrixf(proj);
                         glMatrixMode(GL_MODELVIEW);
-                        glLoadMatrixf(viewInvCol);
+                        glLoadMatrixf(viewInv);
+
+                        // Apply the plane's world-space pose
+                        glMultMatrixf(g_planePoseRow);
 
                         if (desktopTexInitialized) {
                             if (g_useCurvedSurface) {
